@@ -25,6 +25,24 @@ function Fail($Message) {
   exit 1
 }
 
+function Invoke-SetupWithLiveLog($SetupScript) {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $SetupScript 2>&1 |
+    ForEach-Object {
+      $line = $_ | Out-String
+      $line = $line.TrimEnd()
+      if ($line) {
+        Write-Host $line
+        $line | Add-Content -Encoding UTF8 $LogPath
+      }
+    }
+
+  if ($LASTEXITCODE -eq $null) {
+    return 0
+  }
+
+  return $LASTEXITCODE
+}
+
 Set-Location $Root
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] starting" | Set-Content -Encoding UTF8 $LogPath
@@ -45,13 +63,13 @@ if (!(Get-Command node -ErrorAction SilentlyContinue)) {
 
 try {
   $SetupScript = Join-Path $Root "scripts\ensure-env.ps1"
-  cmd /d /s /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$SetupScript`" >> `"$LogPath`" 2>&1"
+  $setupExitCode = Invoke-SetupWithLiveLog $SetupScript
 } catch {
   $_ | Out-String | Add-Content -Encoding UTF8 $LogPath
   Fail (T "\u8fd0\u884c\u73af\u5883\u51c6\u5907\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7\u3002")
 }
 
-if ($LASTEXITCODE -ne 0) {
+if ($setupExitCode -ne 0) {
   Fail (T "\u8fd0\u884c\u73af\u5883\u51c6\u5907\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7\u3002")
 }
 

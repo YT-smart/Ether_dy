@@ -11,13 +11,87 @@ $TorchCu126 = "https://mirrors.aliyun.com/pytorch-wheels/cu126/torch-2.11.0%2Bcu
 $LocalTorchWheel = Join-Path $Root "work\wheels\torch-2.11.0+cu126-cp311-cp311-win_amd64.whl"
 $ModelDir = Join-Path $Root "models\huggingface\Qwen3-ASR-0.6B"
 
-function Step($Message) {
+$script:StagePercent = 0
+
+function Step($Message, $Percent) {
+  $script:StagePercent = $Percent
+  Write-Progress -Activity "Preparing runtime environment" -Status $Message -PercentComplete $Percent
   Write-Host ""
-  Write-Host "==> $Message" -ForegroundColor Cyan
+  Write-Host ("[{0,3}%] ==> {1}" -f $Percent, $Message) -ForegroundColor Cyan
 }
 
 function Warn($Message) {
   Write-Host "!! $Message" -ForegroundColor Yellow
+}
+
+function Format-Size($Bytes) {
+  if ($Bytes -ge 1GB) {
+    return "{0:N2} GB" -f ($Bytes / 1GB)
+  }
+  if ($Bytes -ge 1MB) {
+    return "{0:N1} MB" -f ($Bytes / 1MB)
+  }
+  if ($Bytes -ge 1KB) {
+    return "{0:N1} KB" -f ($Bytes / 1KB)
+  }
+  return "$Bytes B"
+}
+
+function Download-FileWithProgress($Url, $Destination, $Label) {
+  $directory = Split-Path -Parent $Destination
+  New-Item -ItemType Directory -Force -Path $directory | Out-Null
+  $partial = "$Destination.download"
+
+  if (Test-Path $partial) {
+    Remove-Item -Force $partial
+  }
+
+  $request = [System.Net.HttpWebRequest]::Create($Url)
+  $request.UserAgent = "Ether-vs setup"
+  $request.Timeout = 30000
+  $request.ReadWriteTimeout = 30000
+
+  $response = $request.GetResponse()
+  try {
+    $total = [int64]$response.ContentLength
+    $inputStream = $response.GetResponseStream()
+    $outputStream = [System.IO.File]::Open($partial, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+
+    try {
+      $buffer = New-Object byte[] 1048576
+      $downloaded = [int64]0
+      $lastPrintedPercent = -1
+
+      while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $outputStream.Write($buffer, 0, $read)
+        $downloaded += $read
+
+        if ($total -gt 0) {
+          $downloadPercent = [int][Math]::Floor(($downloaded * 100) / $total)
+          $overallPercent = [int][Math]::Min(94, $script:StagePercent + [Math]::Floor($downloadPercent / 5))
+          $status = "{0}% ({1} / {2})" -f $downloadPercent, (Format-Size $downloaded), (Format-Size $total)
+          Write-Progress -Activity $Label -Status $status -PercentComplete $downloadPercent
+          Write-Progress -Id 2 -Activity "Preparing runtime environment" -Status $Label -PercentComplete $overallPercent
+
+          if ($downloadPercent -ge ($lastPrintedPercent + 5)) {
+            Write-Host ("Download progress: {0}% ({1} / {2})" -f $downloadPercent, (Format-Size $downloaded), (Format-Size $total))
+            $lastPrintedPercent = $downloadPercent
+          }
+        } else {
+          Write-Progress -Activity $Label -Status ("Downloaded {0}" -f (Format-Size $downloaded))
+        }
+      }
+    } finally {
+      $outputStream.Dispose()
+      $inputStream.Dispose()
+    }
+  } finally {
+    $response.Dispose()
+  }
+
+  Move-Item -Force $partial $Destination
+  Write-Progress -Activity $Label -Completed
+  Write-Host ("Download complete: {0}" -f $Destination)
 }
 
 function Find-Python311 {
@@ -45,7 +119,7 @@ function Find-Python311 {
 
 Set-Location $Root
 
-Step "Checking base tools"
+Step "Checking base tools" 5
 try {
   $nodeVersion = node -v
   Write-Host "Node: $nodeVersion"
@@ -60,8 +134,9 @@ try {
   Warn "ffmpeg was not found. Transcription needs ffmpeg. Please install it before using the app."
 }
 
+Step "Checking Python virtual environment" 12
 if (!(Test-Path $Python)) {
-  Step "Creating Python virtual environment"
+  Write-Host "Python virtual environment is missing; creating it now."
   $py = Find-Python311
   if ($py[1]) {
     & $py[0] $py[1] -m venv $Venv
@@ -70,10 +145,10 @@ if (!(Test-Path $Python)) {
   }
 }
 
-Step "Upgrading pip"
+Step "Upgrading pip" 22
 & $Python -m pip install -U pip -i $PipIndex --timeout 120 --retries 5
 
-Step "Installing Python packages from Tsinghua mirror"
+Step "Installing Python packages from Tsinghua mirror" 35
 & $Python -m pip install `
   -i $PipIndex `
   --timeout 300 --retries 5 `
@@ -94,6 +169,7 @@ Step "Installing Python packages from Tsinghua mirror"
   "jmespath>=1.0" `
   "pyyaml>=6.0"
 
+Step "Installing qwen-asr" 55
 & $Python -m pip install `
   -i $PipIndex `
   --timeout 300 --retries 5 `
@@ -101,15 +177,16 @@ Step "Installing Python packages from Tsinghua mirror"
   "qwen-asr==0.0.6"
 
 if ($CpuOnly) {
-  Step "Installing CPU torch"
+  Step "Installing CPU torch" 68
   & $Python -m pip install -U torch -i $PipIndex --timeout 300 --retries 5
 } else {
-  Step "Installing CUDA torch"
+  Step "Installing CUDA torch" 68
   if (Test-Path $LocalTorchWheel) {
     & $Python -m pip install --ignore-installed --no-deps --no-cache-dir $LocalTorchWheel
   } else {
     try {
-      & $Python -m pip install --ignore-installed --no-deps --no-cache-dir --timeout 600 --retries 10 $TorchCu126
+      Download-FileWithProgress $TorchCu126 $LocalTorchWheel "Downloading CUDA torch wheel"
+      & $Python -m pip install --ignore-installed --no-deps --no-cache-dir $LocalTorchWheel
     } catch {
       Warn "CUDA torch installation failed. Falling back to CPU torch."
       & $Python -m pip install -U torch -i $PipIndex --timeout 300 --retries 5
@@ -117,7 +194,7 @@ if ($CpuOnly) {
   }
 }
 
-Step "Downloading Qwen3-ASR 0.6B model"
+Step "Downloading Qwen3-ASR 0.6B model" 86
 if (!(Test-Path (Join-Path $ModelDir "model.safetensors"))) {
   New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
   try {
@@ -132,8 +209,9 @@ if (!(Test-Path (Join-Path $ModelDir "model.safetensors"))) {
   Write-Host "Model already exists: $ModelDir"
 }
 
-Step "Verifying runtime"
+Step "Verifying runtime" 96
 & $Python -c "import torch; print('torch', torch.__version__); print('cuda', torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU mode')"
 
+Write-Progress -Activity "Preparing runtime environment" -Completed
 Write-Host ""
-Write-Host "Setup complete. Run 启动.bat to open the app." -ForegroundColor Green
+Write-Host "[100%] Setup complete. Run 启动.bat to open the app." -ForegroundColor Green
